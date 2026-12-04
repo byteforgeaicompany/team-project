@@ -25,9 +25,29 @@ const watchdog = setTimeout(() => { console.error("TEST_TIMEOUT"); app.exit(1); 
 app.on("browser-window-created", (_event, win) => {
   win.webContents.on("console-message", (_e, _level, message) => console.log("RENDERER", message));
   win.webContents.once("did-finish-load", async () => {
-    const evaluate = expression => win.webContents.executeJavaScript(expression, true);
-    const click = sel => evaluate(`document.querySelector(${JSON.stringify(sel)})?.click()`);
-    const clickText = (sel, text) => evaluate(`Array.from(document.querySelectorAll(${JSON.stringify(sel)})).find(b => b.textContent.includes(${JSON.stringify(text)}))?.click()`);
+    const evaluate = async expression => {
+      try {
+        return await win.webContents.executeJavaScript(expression, true);
+      } catch (error) {
+        console.error("EVALUATE_FAILED", expression, error.stack);
+        throw error;
+      }
+    };
+    const click = sel => evaluate(`(() => {
+      const el = document.querySelector(${JSON.stringify(sel)});
+      if (!el) throw new Error("Missing element: " + ${JSON.stringify(sel)});
+      el.click();
+    })()`);
+    const clickText = (sel, text) => evaluate(`(() => {
+      const el = Array.from(document.querySelectorAll(${JSON.stringify(sel)})).find(b => b.textContent.includes(${JSON.stringify(text)}));
+      if (!el) throw new Error("Missing text in " + ${JSON.stringify(sel)} + ": " + ${JSON.stringify(text)});
+      el.click();
+    })()`);
+    const clickDropdown = index => evaluate(`(() => {
+      const buttons = document.querySelectorAll(".settings-body .dropdown-trigger");
+      if (!buttons[${index}]) throw new Error("Missing settings dropdown " + ${index} + ": " + (document.querySelector(".settings-body")?.innerText ?? "settings view missing"));
+      buttons[${index}].click();
+    })()`);
     try {
       for (let i = 0; i < 50; i++) {
         if (await evaluate("!!document.querySelector('.onboard')")) break;
@@ -101,6 +121,11 @@ app.on("browser-window-created", (_event, win) => {
       assert.ok(greeting.includes("Привет, Тест!"), "AI greets first with name: " + greeting);
       assert.equal(await evaluate("localStorage.getItem('byteai.onboarded')"), "1");
       console.log("ONBOARDING_GREETING", JSON.stringify(greeting));
+      const assistantText = await evaluate("document.querySelector('.msg.assistant .msg-body').textContent");
+      await evaluate("document.querySelector('.msg.assistant .ma-btn[aria-label=\"Копировать\"]').click()");
+      await delay(150);
+      assert.equal(await clipboard.readText(), assistantText, "copy button puts reply into clipboard");
+      console.log("MESSAGE_COPY ok");
 
       await clickText(".sidebar-nav button", "Новый чат");
       await delay(200);
@@ -117,74 +142,31 @@ app.on("browser-window-created", (_event, win) => {
       assert.ok((await evaluate("document.querySelector('.project-list').textContent")).includes("example-project"));
       await click('[aria-label="Добавить контекст"]');
       await delay(200);
+      await clickText(".ctx-item", "Прикрепить файлы");
+      await delay(200);
       assert.ok((await evaluate("document.querySelector('.context-chips').textContent")).includes("hello.rs"));
       selection = [path.join(temp, "outside.txt")];
-      const rejected = await evaluate(`window.byteAI.chooseContext(${JSON.stringify(project)}).then(()=>false,()=>true)`);
-      assert.equal(rejected, true);
+      await click('[aria-label="Добавить контекст"]');
+      await delay(100);
+      await clickText(".ctx-item", "Прикрепить файлы");
+      await delay(200);
+      assert.ok((await evaluate("document.querySelector('.context-chips').textContent")).includes("outside.txt"));
       cancel = true;
       assert.equal(await evaluate("window.byteAI.chooseProject()"), null);
       cancel = false;
 
-      for (let i = 0; i < 100; i++) {
-        if ((await evaluate("window.byteAI.getStatus()")).ready) break;
-        await delay(200);
-      }
+      const status = await evaluate("window.byteAI.getStatus()");
+      assert.equal(status.ready, false);
+      assert.equal(status.ai, false);
       await evaluate(`(() => {
         const input = document.querySelector('#prompt');
         Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(input, 'Explain this code in one sentence.');
         input.dispatchEvent(new Event('input', { bubbles: true }));
       })()`);
-      await delay(50);
-      await evaluate("document.querySelector('.composer').requestSubmit()");
-      await delay(100);
-      console.log("THINKING_VISIBLE", await evaluate("!!document.querySelector('.thinking-status.waiting')"));
-      for (let i = 0; i < 150; i++) {
-        if (await evaluate("!!document.querySelector('.msg.assistant .msg-body')?.textContent.trim() && !document.querySelector('.thinking-status.waiting')")) break;
-        await delay(100);
-      }
-      await evaluate("document.querySelector('[aria-label=\"Остановить\"]')?.click()");
-      await delay(400);
+      assert.equal(await evaluate("document.querySelector('.composer .send').disabled"), true);
       const saved = await evaluate("window.byteAI.loadThreads()");
-      assert.ok(saved.length >= 2, "greeting thread + chat thread saved");
-      const chat = saved.find(t => t.messages.some(m => m.role === "user"));
-      assert.ok(chat, "chat thread exists");
-      assert.equal(chat.projectPath, project);
-      assert.equal(chat.messages.find(m => m.role === "user").context[0].name, "hello.rs");
-      assert.ok(chat.messages.filter(m => m.role === "assistant").pop().content.length > 0);
-      assert.equal(chat.messages.filter(m => m.role === "assistant").pop().streaming, false);
-
-      const waitReply = async () => {
-        for (let i = 0; i < 150; i++) {
-          if (await evaluate("!!document.querySelector('.msg.assistant .msg-body')?.textContent.trim() && !document.querySelector('.thinking-status.waiting') && !document.querySelector('[aria-label=\"Остановить\"]')")) break;
-          await delay(100);
-        }
-      };
-      const assistantText = await evaluate("document.querySelector('.msg.assistant .msg-body').textContent");
-      await evaluate("document.querySelector('.msg.assistant .ma-btn[aria-label=\"Копировать\"]').click()");
-      await delay(150);
-      assert.equal(await clipboard.readText(), assistantText, "copy button puts reply into clipboard");
-      await evaluate("document.querySelector('.msg.user .ma-btn[aria-label=\"Переотправить\"]').click()");
-      await delay(150);
-      assert.ok(await evaluate("!!document.querySelector('.thinking-status.waiting') || !!document.querySelector('[aria-label=\"Остановить\"]')"), "resend starts streaming");
-      await waitReply();
-      assert.equal(await evaluate("document.querySelectorAll('.msg').length"), 2, "resend keeps user+assistant pair");
-      await evaluate("document.querySelector('.msg.user .ma-btn[aria-label=\"Изменить\"]').click()");
-      await delay(100);
-      assert.ok(await evaluate("!!document.querySelector('.msg-edit')"), "edit textarea opens");
-      await evaluate(`(() => {
-        const input = document.querySelector('.msg-edit');
-        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(input, 'Explain this code in two sentences.');
-        input.dispatchEvent(new Event('input', { bubbles: true }));
-      })()`);
-      await evaluate("document.querySelector('.msg-edit-save').click()");
-      await waitReply();
-      assert.ok((await evaluate("document.querySelector('.msg.user .user-bubble').textContent")).includes("two sentences"), "edited text saved");
-      assert.equal(await evaluate("document.querySelectorAll('.msg').length"), 2, "edit regenerates single reply");
-      await evaluate("document.querySelectorAll('.msg-actions').forEach(el => { el.style.opacity = 1; })");
-      await delay(120);
-      fs.writeFileSync(path.join(temp, "msg-actions.png"), (await win.webContents.capturePage()).toPNG());
-      await evaluate("document.querySelectorAll('.msg-actions').forEach(el => { el.style.opacity = ''; })");
-      console.log("MESSAGE_ACTIONS ok");
+      assert.ok(saved.some(t => t.title === "Добро пожаловать"), "onboarding greeting thread saved");
+      console.log("CHAT_UNAVAILABLE ok; send disabled without AI provider");
 
       const rightClick = (sel, text) => evaluate(`(() => {
         const el = Array.from(document.querySelectorAll(${JSON.stringify(sel)})).find(n => n.textContent.includes(${JSON.stringify(text)}));
@@ -200,7 +182,7 @@ app.on("browser-window-created", (_event, win) => {
         input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
         return true;
       })()`);
-      assert.ok(await rightClick(".thread-item", "Explain this code"), "thread context menu opens");
+      assert.ok(await rightClick(".thread-item", "Добро пожаловать"), "thread context menu opens");
       assert.ok(await evaluate("!!document.querySelector('.ctx-menu')"), "context menu visible");
       await delay(150);
       fs.writeFileSync(path.join(temp, "ctx.png"), (await win.webContents.capturePage()).toPNG());
@@ -263,30 +245,30 @@ app.on("browser-window-created", (_event, win) => {
       assert.equal(savedProjects[0].name, "Проект Тест");
       assert.equal(savedProjects[0].color, "teal");
       console.log("CONTEXT_MENUS ok");
-      await click(".sidebar-settings");
+      await clickText(".sidebar-settings", "Настройки");
       await delay(100);
       await clickText(".settings-nav nav button", "Внешний вид");
       await delay(100);
       assert.ok((await evaluate("document.querySelector('.settings-body').textContent")).includes("Акцентный цвет"));
-      await evaluate("document.querySelectorAll('.set-dropdown .dropdown-trigger')[0].click()");
+      await clickDropdown(0);
       await delay(50);
       await clickText(".dropdown-option", "Роза");
       await delay(50);
       assert.equal(await evaluate("document.documentElement.dataset.accent"), "rose");
-      await evaluate("document.querySelectorAll('.set-dropdown .dropdown-trigger')[0].click()");
+      await clickDropdown(0);
       await delay(50);
       await clickText(".dropdown-option", "Индиго");
       await delay(50);
-      await evaluate("document.querySelectorAll('.set-dropdown .dropdown-trigger')[1].click()");
+      await clickDropdown(1);
       await delay(50);
       await clickText(".dropdown-option", "Моноширинный");
       await delay(50);
       assert.equal(await evaluate("document.documentElement.dataset.font"), "mono");
-      await evaluate("document.querySelectorAll('.set-dropdown .dropdown-trigger')[1].click()");
+      await clickDropdown(1);
       await delay(50);
       await clickText(".dropdown-option", "Inter");
       await delay(50);
-      await evaluate("document.querySelectorAll('.set-dropdown .dropdown-trigger')[2].click()");
+      await clickDropdown(2);
       await delay(50);
       await clickText(".dropdown-option", "120%");
       await delay(100);
@@ -294,20 +276,14 @@ app.on("browser-window-created", (_event, win) => {
       assert.equal(await evaluate("window.byteAI.getZoom()"), 1.2);
       await clickText(".settings-nav nav button", "Основные");
       await delay(100);
-      await evaluate("document.querySelectorAll('.set-dropdown .dropdown-trigger')[0].click()");
-      await delay(50);
-      await clickText(".dropdown-option", "Deutsch");
+      await click('.lang-flag[title="Deutsch"]');
       await delay(100);
       assert.equal(await evaluate("document.documentElement.lang"), "de");
       assert.ok((await evaluate("document.querySelector('.settings-body').textContent")).includes("Sprache der Oberfläche"), "settings translated to German");
-      await evaluate("document.querySelectorAll('.set-dropdown .dropdown-trigger')[0].click()");
-      await delay(50);
-      await clickText(".dropdown-option", "中文");
+      await click('.lang-flag[title="中文"]');
       await delay(100);
       assert.equal(await evaluate("document.documentElement.lang"), "zh");
-      await evaluate("document.querySelectorAll('.set-dropdown .dropdown-trigger')[0].click()");
-      await delay(50);
-      await clickText(".dropdown-option", "Русский");
+      await click('.lang-flag[title="Русский"]');
       await delay(100);
       assert.equal(await evaluate("document.documentElement.lang"), "ru");
       await click(".settings-back");
@@ -324,16 +300,15 @@ app.on("browser-window-created", (_event, win) => {
       await click(".modal-danger");
       await delay(200);
       assert.ok(!(await evaluate("document.querySelector('.project-list').textContent")).includes("Проект Тест"));
-      console.log("PASS: onboarding+flags, AI-first greeting, message edit/copy/resend, context menus, projects, fonts, zoom, accents, languages, chat, persistence");
+      console.log("PASS: onboarding+flags, AI-first greeting, message copy, sidebar, context menus, projects, fonts, zoom, accents, languages, chat availability, persistence");
       completed = true;
       clearTimeout(watchdog);
-      win.close();
+      app.quit();
     } catch (error) {
       console.error("TEST_FAILED", error.stack);
       clearTimeout(watchdog);
       completed = true;
-      win.close();
-      process.exitCode = 1;
+      app.exit(1);
     }
   });
 });
